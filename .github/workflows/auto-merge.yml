@@ -1,22 +1,30 @@
 name: auto-merge
 
-# PR が開いたら native auto-merge を有効化する。branch protection が
-# required check `test` を要求するため、実際の merge は CI green 後。
+# ippoan/ci-workflows の auto-merge.yml reusable workflow を呼ぶ。
+# reusable 側で次の 2 段を行う:
+#   1. `Secret Scan (gitleaks)` — PR で足された commit 範囲 (base..head) を
+#      gitleaks で検査する。検出があると Auto Merge は skip され merge されない
+#      (ippoan/ci-workflows#191)。誤検知は該当行に `gitleaks:allow` か、
+#      fingerprint を repo 直下の `.gitleaksignore` に足す。
+#   2. `Auto Merge` — 兄弟 check の完了を待ってから、GitHub App token で
+#      `gh pr merge --auto --squash` を叩く。
+# 実際の merge gate は引き続き branch protection の required check `test`。
+#
+# `synchronize` も拾う: 後から足した commit も gitleaks で検査するため。
+# draft は対象外 (試し PR は draft で、CLAUDE.md)。fork PR は secrets が
+# 渡らないので対象外。
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review]
+    types: [opened, reopened, ready_for_review, synchronize]
 
 permissions:
   contents: write
   pull-requests: write
 
 jobs:
-  enable:
-    runs-on: ubuntu-latest
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh pr merge --auto --squash \
-            "${{ github.event.pull_request.number }}" \
-            -R "${{ github.repository }}"
+  auto-merge:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    uses: ippoan/ci-workflows/.github/workflows/auto-merge.yml@main
+    secrets: inherit
