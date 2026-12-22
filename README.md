@@ -17,6 +17,7 @@ ippoan の **public repo 横断・意味検索(セマンティックコード検
   ├─ 全 public repo を clone --filter=blob:none
   ├─ 前回 commit との git diff --name-status で変更ファイルのみ再処理
   ├─ tree-sitter で関数/クラス単位にチャンク化 (indexer/chunker.py)
+  ├─ ファイル先頭の説明コメントを別の 1 件に (lang=summary。機能・画面を探す `kind="files"` が使う)
   ├─ fastembed (ONNX) で埋め込み → sqlite-vec
   ├─ gzip して Release asset `code-index.db.gz` を差し替え(常に最新 1 本)
   └─ 同じ DB を Actions artifact にも保存(直近 14 日分の履歴・デバッグ用)

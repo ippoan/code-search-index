@@ -47,3 +47,12 @@ def test_build_and_reuse_caches(tmp_path):
 def test_missing_chunk_cache_is_empty(tmp_path):
     assert caches.load_chunk_cache(str(tmp_path / "nope.json.gz")) == {}
     assert caches.load_chunk_cache("") == {}
+
+
+def test_chunk_cache_of_another_chunker_is_ignored(tmp_path):
+    import gzip
+    import json
+    old = tmp_path / "chunks.json.gz"
+    with gzip.open(old, "wt") as f:
+        json.dump({"org/r1": {"sha": "abc", "chunks": []}}, f)
+    assert caches.load_chunk_cache(str(old)) == {}
