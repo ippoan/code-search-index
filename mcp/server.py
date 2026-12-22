@@ -446,7 +446,9 @@ def find_callers(symbol: str = "", repo: str = "", path: str = "",
 SUMMARY_LANG = "summary"
 DOC_LANGS = ("markdown", "toml", "yaml")
 SUMMARY_SHOWN = 6
-RRF = 60
+# Smaller = a file that tops one ranking outweighs one that is middling in both.
+# 20 measured best over 34 alc-app queries (60 buried exact word matches).
+RRF = 20
 
 
 def _tokens(text: str) -> list[str]:
