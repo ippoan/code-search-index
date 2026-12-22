@@ -160,8 +160,7 @@ def collect_repo_work(db, args, name: str) -> tuple[str, list, int] | None:
         text = gitsync.read_text(args.workdir, name, path)
         if text is None:
             continue
-        for ch in chunker.chunk_file(text, ext):
-            pending.append((path, ch, lang))
+        pending.extend(chunker.file_chunks(path, text, ext))
 
     resume_from = 0
     if resume:

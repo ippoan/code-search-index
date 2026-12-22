@@ -13,13 +13,16 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
 import sqlite3
 import struct
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.request
 
 try:  # mcp >= 2 renamed FastMCP to MCPServer (same tool()/run() surface)
@@ -158,6 +161,7 @@ _db: sqlite3.Connection | None = None
 _calls_db: sqlite3.Connection | None = None
 _last_check = 0.0
 _dup_map: dict[str, list] | None = None
+_summaries: "Summaries | None" = None
 
 
 def _cache_path(name: str) -> str:
@@ -254,7 +258,7 @@ def _refresh() -> None:
     """Pull whatever changed in the release. Each asset is independent: a
     failure warns and keeps the previous copy, and a missing asset just means
     the tool that needs it says so."""
-    global _db, _calls_db, _dup_map
+    global _db, _calls_db, _dup_map, _summaries
     rel = _release()
     if rel is None:
         return
@@ -271,6 +275,7 @@ def _refresh() -> None:
         if name == ASSET and _db is not None:
             _db.close()
             _db = None
+            _summaries = None
         elif name == DUP_ASSET:
             _dup_map = None  # reload the ledger alongside the new DB
         elif name == CALLS_ASSET and _calls_db is not None:
@@ -436,37 +441,141 @@ def find_callers(symbol: str = "", repo: str = "", path: str = "",
     return "\n".join(out)
 
 
+# --- file summaries: the comment that opens a file (indexer/chunker.py) ---
+
+SUMMARY_LANG = "summary"
+DOC_LANGS = ("markdown", "toml", "yaml")
+SUMMARY_SHOWN = 6
+RRF = 60
+
+
+def _tokens(text: str) -> list[str]:
+    """Latin words (camelCase split) and Japanese character pairs. Pairs of
+    hiragana are mostly grammar, so they are left out."""
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", unicodedata.normalize("NFKC", text))
+    out = re.findall(r"[a-z0-9]+", text.lower())
+    for run in re.findall(r"[\u3041-\u30ff\u3400-\u9fff々]+", text):
+        pairs = (run[i:i + 2] for i in range(len(run) - 1))
+        out += [p for p in pairs if not re.fullmatch(r"[\u3041-\u309f]{2}", p)]
+    return out
+
+
+class Summaries:
+    """Word match (BM25) over the summaries. The embedding model is trained on
+    code and is weak on Japanese prose, which is what most of them are."""
+
+    def __init__(self, db: sqlite3.Connection):
+        self.rows = db.execute(
+            "SELECT id, repo, path, text FROM chunks WHERE lang = ?",
+            (SUMMARY_LANG,)).fetchall()
+        self.docs = [_tokens(os.path.basename(path) + " " + text)
+                     for _, _, path, text in self.rows]
+        self.postings: dict[str, dict[int, int]] = {}
+        for i, doc in enumerate(self.docs):
+            for t in doc:
+                hits = self.postings.setdefault(t, {})
+                hits[i] = hits.get(i, 0) + 1
+        self.mean = sum(map(len, self.docs)) / max(len(self.docs), 1)
+
+    def by_words(self, query: str, repos: set[str] | None) -> list[int]:
+        """Chunk ids, best first; only those sharing a word with the query."""
+        score: dict[int, float] = {}
+        for t in set(_tokens(query)):
+            hits = self.postings.get(t, {})
+            idf = math.log(1 + (len(self.docs) - len(hits) + .5) / (len(hits) + .5))
+            for i, n in hits.items():
+                if repos is None or self.rows[i][1] in repos:
+                    norm = 1.2 * (.25 + .75 * len(self.docs[i]) / self.mean)
+                    score[i] = score.get(i, 0) + idf * n * 2.2 / (n + norm)
+        return [self.rows[i][0] for i in sorted(score, key=lambda i: -score[i])]
+
+
+def _fuse(*rankings: list[int]) -> list[int]:
+    """Reciprocal rank fusion."""
+    score: dict[int, float] = {}
+    for ranking in rankings:
+        for pos, cid in enumerate(ranking):
+            score[cid] = score.get(cid, 0) + 1 / (RRF + pos)
+    return sorted(score, key=lambda c: -score[c])
+
+
+def _nearest(db: sqlite3.Connection, vec, k: int, where: str, params: list) -> list:
+    """The k nearest chunks among those matching `where` (filtered before the
+    k is taken, not after)."""
+    return db.execute(
+        "SELECT c.id, c.repo, c.path, c.start_line, c.end_line, c.symbol, c.lang, "
+        "c.text, v.distance "
+        "FROM (SELECT rowid, distance FROM vec_chunks WHERE embedding MATCH ? "
+        f"      AND k = ? AND rowid IN (SELECT id FROM chunks WHERE {where})) v "
+        "JOIN chunks c ON c.id = v.rowid ORDER BY v.distance",
+        (struct.pack(f"{DIMS}f", *vec), k, *params),
+    ).fetchall()
+
+
+def _find_files(db: sqlite3.Connection, query: str, vec, repos: set[str] | None,
+                k: int) -> list[str]:
+    """Files whose opening comment fits the query, one line each."""
+    global _summaries
+    if _summaries is None:
+        _summaries = Summaries(db)
+    if not _summaries.rows:
+        return []  # an index from before summaries existed
+    where, params = _in_repos("lang = ?", [SUMMARY_LANG], repos)
+    near = [r[0] for r in _nearest(db, vec, 200, where, params)]
+    rows = {r[0]: r for r in _summaries.rows}
+    out = []
+    for cid in _fuse(near, _summaries.by_words(query, repos)[:200])[:k]:
+        _, repo, path, text = rows[cid]
+        out.append(f"- {repo}/{path} — {' '.join(text.split())[:140]}")
+    return out
+
+
+def _in_repos(where: str, params: list, repos: set[str] | None) -> tuple[str, list]:
+    if repos is None:
+        return where, params
+    marks = ", ".join("?" * len(repos))
+    return f"{where} AND repo IN ({marks})", [*params, *sorted(repos)]
+
+
 @mcp.tool()
-def semantic_code_search(query: str, k: int = 8, repo: str = "") -> str:
+def semantic_code_search(query: str, k: int = 8, repo: str = "",
+                         kind: str = "all") -> str:
     """Search the ippoan public-repo codebase by meaning, not exact text.
 
     Use natural language (Japanese or English) to describe the behavior or
     concept you are looking for, e.g. "勤怠の休息時間を丸める処理" or
     "tenant_id resolution from KV". Returns the top matching code chunks as
-    repo/path:start-end with a snippet. Optional `repo` restricts results to
-    one repository name.
+    repo/path:start-end with a snippet, preceded by the files whose opening
+    comment fits the query. To find which file or screen provides a feature,
+    pass kind="files" (that list only, k entries) and describe it in the words
+    the UI or a comment would use. kind="code" leaves out docs and config.
+    Optional `repo` is "org/name" (or just "name").
     """
+    if kind not in ("all", "code", "files"):
+        return "semantic_code_search: kind は all / code / files のどれかです"
     db = _ensure_db()
+    repos = None
+    if repo:
+        repos = {r for (r,) in db.execute("SELECT repo FROM repos")
+                 if repo in (r, r.split("/")[-1])}
+        if not repos:
+            return f"repo={repo}: 索引にありません (org/name で指定してください)"
     model = _ensure_model()
     vec = next(iter(model.embed([query])))
-    fetch = max(k * 8, 50) if repo else k
-    rows = db.execute(
-        "SELECT c.repo, c.path, c.start_line, c.end_line, c.symbol, c.lang, "
-        "c.text, v.distance "
-        "FROM (SELECT rowid, distance FROM vec_chunks WHERE embedding MATCH ? "
-        "      ORDER BY distance LIMIT ?) v "
-        "JOIN chunks c ON c.id = v.rowid ORDER BY v.distance",
-        (struct.pack(f"{DIMS}f", *vec), fetch),
-    ).fetchall()
-    if repo:
-        rows = [r for r in rows if r[0] == repo][:k]
-    if not rows:
+    files = _find_files(db, query, vec, repos, k if kind == "files" else SUMMARY_SHOWN)
+    rows = []
+    if kind != "files":
+        skip = [SUMMARY_LANG, *(DOC_LANGS if kind == "code" else ())]
+        where, params = _in_repos(
+            f"lang NOT IN ({', '.join('?' * len(skip))})", skip, repos)
+        rows = _nearest(db, vec, k, where, params)
+    if not rows and not files:
         return "no results"
     global _dup_map
     if _dup_map is None:
         _dup_map = _load_dup_map()
-    out = []
-    for r, path, start, end, symbol, lang, text, dist in rows:
+    out = ["## 先頭の説明が合うファイル\n" + "\n".join(files)] if files else []
+    for _, r, path, start, end, symbol, lang, text, dist in rows:
         head = f"## {r}/{path}:{start}-{end}"
         if symbol:
             head += f"  ({symbol})"

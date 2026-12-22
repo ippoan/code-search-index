@@ -12,6 +12,7 @@ import sqlite3
 import struct
 from dataclasses import dataclass
 
+from .chunker import SUMMARY_LANG
 from .db import DIMS
 
 
@@ -50,13 +51,15 @@ def open_index(path: str) -> sqlite3.Connection:
 
 
 def search(db: sqlite3.Connection, vec, k: int = 20) -> list[Hit]:
-    """Top-k nearest chunks for one embedding, nearest first."""
+    """Top-k nearest code chunks for one embedding, nearest first. File
+    summaries are left out (so a few less than k may come back): callers
+    compare code with code."""
     rows = db.execute(
         "SELECT c.repo, c.path, c.start_line, c.end_line, c.symbol, c.lang, "
         "length(c.text), v.distance "
         "FROM (SELECT rowid, distance FROM vec_chunks WHERE embedding MATCH ? "
         "      ORDER BY distance LIMIT ?) v JOIN chunks c ON c.id = v.rowid "
-        "ORDER BY v.distance",
-        (struct.pack(f"{DIMS}f", *vec), k),
+        "WHERE c.lang != ? ORDER BY v.distance",
+        (struct.pack(f"{DIMS}f", *vec), k, SUMMARY_LANG),
     ).fetchall()
     return [Hit(*r) for r in rows]

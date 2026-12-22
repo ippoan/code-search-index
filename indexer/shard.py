@@ -40,8 +40,7 @@ def collect_full(workdir: str, name: str) -> list:
         text = gitsync.read_text(workdir, name, path)
         if text is None:
             continue
-        for ch in chunker.chunk_file(text, ext):
-            pending.append((path, ch, lang))
+        pending.extend(chunker.file_chunks(path, text, ext))
     return pending
 
 

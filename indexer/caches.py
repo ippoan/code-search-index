@@ -31,6 +31,10 @@ import sys
 
 from . import db as dbm
 
+# Bump when chunker.py's output changes shape: every repo is then re-chunked,
+# while vectors (keyed by content) stay reusable.
+CHUNKS_VERSION = 2
+
 
 def text_hash(embed_text: str) -> bytes:
     """Cache key for one embedding — model change invalidates naturally."""
@@ -57,7 +61,11 @@ def load_chunk_cache(path: str) -> dict:
         return {}
     try:
         with gzip.open(path, "rt", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        if data.pop("__version__", 1) != CHUNKS_VERSION:
+            print("chunk cache is from another chunker -> ignoring", file=sys.stderr)
+            return {}
+        return data
     except Exception as e:
         print(f"chunk cache unreadable ({e}) -> ignoring", file=sys.stderr)
         return {}
@@ -83,7 +91,7 @@ def build_caches(index_db_path: str, chunks_out: str, vectors_out: str) -> None:
 
     os.makedirs(os.path.dirname(chunks_out) or ".", exist_ok=True)
     with gzip.open(chunks_out, "wt", encoding="utf-8", compresslevel=6) as f:
-        json.dump(data, f, ensure_ascii=False)
+        json.dump({"__version__": CHUNKS_VERSION, **data}, f, ensure_ascii=False)
 
     if os.path.exists(vectors_out):
         os.remove(vectors_out)

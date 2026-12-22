@@ -8,6 +8,7 @@ Unsupported file types fall back to plain line windows.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 MAX_CHUNK_LINES = 250
@@ -19,6 +20,13 @@ EMBED_MAX_CHARS = 2000
 WINDOW_LINES = 80
 WINDOW_OVERLAP = 15
 MIN_CONTENT_LINES = 3
+
+# The `lang` of a file-summary row. Not in dedup's CODE_LANGS, and
+# indexer/search.py drops it, so duplicate detection never sees these rows.
+SUMMARY_LANG = "summary"
+SUMMARY_MAX_CHARS = 300
+SUMMARY_MIN_CHARS = 15
+SUMMARY_SCAN_CHARS = 6000
 
 LANG_BY_EXT = {
     ".rs": "rust",
@@ -175,6 +183,55 @@ def chunk_file(text: str, ext: str) -> list[Chunk]:
 
 def chunk_lang(ext: str) -> str:
     return LANG_BY_EXT.get(ext, "")
+
+
+# Paths whose leading comment does not describe a feature.
+_SUMMARY_SKIP_PATH = re.compile(
+    r"(^|/)(tests?|__tests__|fixtures?|vendor|generated|node_modules)/"
+    r"|(^|/)test_[^/]*$|[._](test|spec)\.[^/]*$|\.d\.ts$")
+_SUMMARY_SKIP_TEXT = re.compile(
+    r"copyright|licensed under|SPDX-License|do not edit|auto-?generated"
+    r"|^\s*(eslint|global|@ts-|biome-)", re.I)
+# What may precede the comment: blank lines, imports, a directive, <script>.
+_LEAD_JS = r"(?:[ \t]*(?:<script[^>]*>|import\b[^\n]*|['\"]use \w+['\"];?)?[ \t]*\n)*[ \t]*"
+_LEAD_C = r"(?:[ \t]*(?:#[^\n]*|package\b[^\n]*|import\b[^\n]*)?\n)*[ \t]*"
+_BLOCK = r"/\*+(.*?)\*+/"
+_SLASHES = r"((?://[/!]?[^\n]*\n)+)"
+_SUMMARY_RE = {
+    "rust": re.compile(r"\s*((?://![^\n]*\n)+)"),
+    "python": re.compile(r"(?:\s*#[^\n]*\n)*\s*[rR]?(?:\"\"\"(.*?)\"\"\"|\'\'\'(.*?)\'\'\')", re.S),
+    "bash": re.compile(r"(?:#![^\n]*\n)?\s*((?:#[^\n]*\n)+)"),
+}
+for _l in ("typescript", "tsx", "javascript", "vue"):
+    _SUMMARY_RE[_l] = re.compile(f"{_LEAD_JS}(?:{_BLOCK}|{_SLASHES})", re.S)
+for _l in ("go", "kotlin", "java", "c", "cpp"):
+    _SUMMARY_RE[_l] = re.compile(f"{_LEAD_C}(?:{_BLOCK}|{_SLASHES})", re.S)
+
+
+def summary_chunk(path: str, text: str, ext: str) -> Chunk | None:
+    """The comment that opens a file, as a chunk of its own: what this file is
+    for, in its author's words. Inside a normal 80-line window it is drowned
+    out by the code that follows."""
+    pattern = _SUMMARY_RE.get(LANG_BY_EXT.get(ext, ""))
+    if pattern is None or _SUMMARY_SKIP_PATH.search(path):
+        return None
+    head = text[:SUMMARY_SCAN_CHARS].replace("\r\n", "\n")
+    m = pattern.match(head)
+    if m is None:
+        return None
+    body = next(g for g in m.groups() if g is not None)
+    body = re.sub(r"(?m)^[ \t]*(?://[/!]?|\*|#)?[ \t]?", "", body).strip()
+    if len(body) < SUMMARY_MIN_CHARS or _SUMMARY_SKIP_TEXT.search(body[:SUMMARY_MAX_CHARS]):
+        return None
+    return Chunk(1, head.count("\n", 0, m.end()) + 1, "", body[:SUMMARY_MAX_CHARS])
+
+
+def file_chunks(path: str, text: str, ext: str) -> list[tuple[str, Chunk, str]]:
+    """Every row the index holds for one file: (path, chunk, lang)."""
+    summary = summary_chunk(path, text, ext)
+    lang = chunk_lang(ext)
+    return ([(path, summary, SUMMARY_LANG)] if summary else []) + [
+        (path, ch, lang) for ch in chunk_file(text, ext)]
 
 
 def embed_text(repo: str, path: str, text: str) -> str:

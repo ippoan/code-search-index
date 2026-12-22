@@ -70,7 +70,8 @@ jobs:
           key: fastembed-jina-embeddings-v2-base-code-v1
 
       # Read-only: the merge job of a successful build saves these. Bump the
-      # `caches-v1` prefix when chunker.py's output changes shape.
+      # `caches-v1` prefix when the model or embed_text changes; for a new chunk
+      # shape bump CHUNKS_VERSION (indexer/caches.py) so vectors are kept.
       - name: Restore build caches
         uses: actions/cache/restore@v4
         with:
