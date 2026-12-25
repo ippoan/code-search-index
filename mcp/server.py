@@ -25,6 +25,8 @@ import time
 import unicodedata
 import urllib.request
 
+from type_twins import TypeTwins
+
 try:  # mcp >= 2 renamed FastMCP to MCPServer (same tool()/run() surface)
     from mcp.server.mcpserver import MCPServer as FastMCP
 except ImportError:  # mcp 1.x
@@ -162,6 +164,7 @@ _calls_db: sqlite3.Connection | None = None
 _last_check = 0.0
 _dup_map: dict[str, list] | None = None
 _summaries: "Summaries | None" = None
+_type_twins: TypeTwins | None = None
 
 
 def _cache_path(name: str) -> str:
@@ -258,7 +261,7 @@ def _refresh() -> None:
     """Pull whatever changed in the release. Each asset is independent: a
     failure warns and keeps the previous copy, and a missing asset just means
     the tool that needs it says so."""
-    global _db, _calls_db, _dup_map, _summaries
+    global _db, _calls_db, _dup_map, _summaries, _type_twins
     rel = _release()
     if rel is None:
         return
@@ -276,6 +279,7 @@ def _refresh() -> None:
             _db.close()
             _db = None
             _summaries = None
+            _type_twins = None
         elif name == DUP_ASSET:
             _dup_map = None  # reload the ledger alongside the new DB
         elif name == CALLS_ASSET and _calls_db is not None:
@@ -446,6 +450,7 @@ def find_callers(symbol: str = "", repo: str = "", path: str = "",
 SUMMARY_LANG = "summary"
 DOC_LANGS = ("markdown", "toml", "yaml")
 SUMMARY_SHOWN = 6
+NAMED_SHOWN = 3
 # Smaller = a file that tops one ranking outweighs one that is middling in both.
 # 20 measured best over 34 alc-app queries (60 buried exact word matches).
 RRF = 20
@@ -551,6 +556,9 @@ def semantic_code_search(query: str, k: int = 8, repo: str = "",
     comment fits the query. To find which file or screen provides a feature,
     pass kind="files" (that list only, k entries) and describe it in the words
     the UI or a comment would use. kind="code" leaves out docs and config.
+    A hit that defines a struct / interface also lists the types whose fields
+    mostly coincide with it (same repo included) and where they differ. Put a
+    type's exact name in the query to get its definition first.
     Optional `repo` is "org/name" (or just "name").
     """
     if kind not in ("all", "code", "files"):
@@ -573,18 +581,28 @@ def semantic_code_search(query: str, k: int = 8, repo: str = "",
         rows = _nearest(db, vec, k, where, params)
     if not rows and not files:
         return "no results"
-    global _dup_map
+    global _dup_map, _type_twins
     if _dup_map is None:
         _dup_map = _load_dup_map()
+    if _type_twins is None and rows:
+        _type_twins = TypeTwins(db)
+    if rows:
+        ids = _type_twins.named(query, repos)[:NAMED_SHOWN]
+        named = db.execute(
+            "SELECT id, repo, path, start_line, end_line, symbol, lang, text, NULL "
+            f"FROM chunks WHERE id IN ({', '.join('?' * len(ids))})", ids).fetchall()
+        rows = (named + [r for r in rows if r[0] not in ids])[:max(k, len(named))]
     out = ["## 先頭の説明が合うファイル\n" + "\n".join(files)] if files else []
-    for _, r, path, start, end, symbol, lang, text, dist in rows:
+    for cid, r, path, start, end, symbol, lang, text, dist in rows:
         head = f"## {r}/{path}:{start}-{end}"
         if symbol:
             head += f"  ({symbol})"
-        block = f"{head}  [dist {dist:.3f}]"
+        block = head + ("  [名前が一致]" if dist is None else f"  [dist {dist:.3f}]")
         for other, n, sim in _dup_map.get(f"{r}/{path}", []):
             block += (f"\n⚠ near-duplicate: このファイルは {other} と"
                       f"ほぼ同一の実装を含む (chunks {n}, sim {sim})")
+        for note in _type_twins.notes(cid):
+            block += f"\n{note}"
         snippet = "\n".join(text.split("\n")[:25])
         out.append(f"{block}\n```{lang}\n{snippet}\n```")
     updated = db.execute("SELECT value FROM meta WHERE key='updated_at'").fetchone()
