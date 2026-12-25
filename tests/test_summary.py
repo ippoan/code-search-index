@@ -65,6 +65,7 @@ def server(monkeypatch):
     for name in ("mcp", "mcp.server"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", fake)
+    monkeypatch.syspath_prepend(str(ROOT / "mcp"))  # its sibling modules
     spec = importlib.util.spec_from_file_location("csi_server", ROOT / "mcp" / "server.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -114,6 +115,19 @@ def test_repo_is_filtered_before_the_limit(ask):
     assert "org/other" not in out
     assert "docs/a.md:1-3" not in ask("x", k=2, repo="org/app", kind="code")
     assert "org/other/o" in ask("x", k=2)
+
+
+def test_a_type_hit_names_its_look_alike(ask, db):
+    text = "pub struct Row {{\n    pub id: i64,\n    pub name: String,\n    pub at: {},\n}}"
+    for path, at in (("src/a.rs", "i64"), ("src/b.rs", "String")):
+        dbm.insert_chunk(db, "org/types", path, chunker.Chunk(7, 11, "Row", text.format(at)), "rust", axis(0))
+    # unrelated by meaning, asked for by name
+    dbm.insert_chunk(db, "org/types", "src/c.rs", chunker.Chunk(1, 5, "Zed", text.format("u8").replace("Row", "Zed")), "rust", axis(9))
+    dbm.set_repo_commit(db, "org/types", "abc", "now")
+    out = ask("x", k=2, repo="org/types")
+    assert "⚠ 似た型: org/types/src/b.rs:7 の Row (欄の名前 3 個が一致 / 型が違う at: i64 ⇔ String)" in out
+    assert ask("Zed の欄", k=1, repo="org/types").startswith("## org/types/src/c.rs:1-5  (Zed)  [名前が一致]")
+    assert "[名前が一致]" not in ask("Zed の欄", k=1, repo="org/app")
 
 
 def test_bad_arguments_and_an_index_without_summaries(ask, db):
